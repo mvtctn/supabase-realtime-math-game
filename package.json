@@ -1,16 +1,14 @@
 {
-  "name": "supabase-game-starter",
+  "name": "math-puzzles-vibegit",
   "version": "0.1.0",
   "private": true,
   "scripts": {
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "next lint",
-    "gen-types": "supabase gen types typescript --project-id $PROJECT_ID > supabase/database.types.ts"
+    "lint": "next lint"
   },
   "dependencies": {
-    "@supabase/supabase-js": "^2.39.1",
     "emojisplosion": "^2.6.1",
     "next": "14.0.4",
     "react": "^18",

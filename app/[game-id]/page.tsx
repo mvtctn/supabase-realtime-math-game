@@ -1,17 +1,17 @@
 'use client'
 
-import {
-  REALTIME_LISTEN_TYPES,
-  REALTIME_POSTGRES_CHANGES_LISTEN_EVENT,
-  REALTIME_PRESENCE_LISTEN_EVENTS,
-} from '@supabase/supabase-js'
 import { useParams, useRouter } from 'next/navigation'
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { emojisplosion } from 'emojisplosion'
-import { supabaseClient } from '@/supabase/client'
 import { classNames } from '@/lib/classNames'
 import { generateCards } from '@/lib/generateCards'
 import { GameState, LocalGameBoardState, Player } from '@/lib/types'
+import {
+  getRoom,
+  getRoomResults,
+  updateRoomStatus,
+  upsertPlayerResult,
+} from '@/lib/vibedb'
 
 const defaultGameBoardState: LocalGameBoardState = {
   cards: Array.from({ length: 16 }, (_, i) => ({
@@ -26,46 +26,16 @@ const defaultGameState: GameState = {
   status: 'idle',
 }
 
-const getGame = async (gameId: string) => {
-  const gameResult = await supabaseClient
-    .from('rooms')
-    .select()
-    .eq('room_name', gameId)
-    .single()
-
-  if (gameResult.error) {
-    console.error(gameResult.error)
-    return null
-  }
-
-  return gameResult.data
-}
-
-const upsertResult = async (gameId: string, name: string, result: number) => {
-  await supabaseClient.from('results').upsert({
-    room_name: gameId,
-    name: name,
-    result: result,
-  })
-}
-
-const updateGameState = async (gameId: string, state: GameState) => {
-  await supabaseClient.from('rooms').upsert({
-    room_name: gameId,
-    state: JSON.stringify(state),
-  })
-}
-
 export default function Game() {
   const routerParams = useParams()
   const router = useRouter()
   const roomName = routerParams['game-id'] as string
 
   const [showResults, setShowResults] = useState(false)
+  const [copied, setCopied] = useState(false)
 
   const [users, setUsers] = useState<Player[]>([])
-  const currentUser =
-    (typeof window !== 'undefined' && sessionStorage.getItem('name')) || ''
+  const [currentUser, setCurrentUser] = useState('')
   const [ready, setReady] = useState(false)
 
   const [gameState, setGameState] = useState<GameState>(defaultGameState)
@@ -75,24 +45,69 @@ export default function Game() {
 
   const [startGameCounter, setStartGameCounter] = useState<number | null>(null)
   const [counter, setCounter] = useState(10 * 60)
-  const [usersSynced, setUsersSynced] = useState(false)
-
   const [isResetting, setIsResetting] = useState(false)
+
+  const gameStateRef = useRef(gameState)
+  gameStateRef.current = gameState
+  const countdownStartedRef = useRef(false)
 
   useEffect(() => {
     if (typeof window === 'undefined') return
-    if (currentUser === '') {
+    const saved = sessionStorage.getItem('name') || ''
+    if (!saved) {
       router.push(`/join-game?game-id=${roomName}`)
+      return
     }
-    const fetchGame = async () => {
-      const game = await getGame(roomName)
-      if (!game) {
+    setCurrentUser(saved)
+  }, [roomName, router])
+
+  const syncRoom = useCallback(async () => {
+    if (!roomName || !currentUser) return
+    try {
+      const [room, rows] = await Promise.all([
+        getRoom(roomName),
+        getRoomResults(roomName),
+      ])
+      if (!room) {
         router.push('/?error=game-not-found')
         return
       }
+
+      const mappedUsers: Player[] = rows.map((r) => ({
+        name: r.name,
+        score: Number(r.result || 0),
+        ready: r.ready === true || r.ready === 'true',
+      }))
+
+      setUsers(mappedUsers)
+
+      const me = mappedUsers.find((u) => u.name === currentUser)
+      if (me?.ready) {
+        setReady(true)
+      }
+
+      if (
+        mappedUsers.length > 0 &&
+        mappedUsers.every((u) => u.ready) &&
+        gameStateRef.current.status === 'idle' &&
+        !countdownStartedRef.current
+      ) {
+        countdownStartedRef.current = true
+        setStartGameCounter(5)
+      }
+    } catch (err) {
+      console.error('Failed to sync room:', err)
     }
-    fetchGame()
-  }, [roomName, router, currentUser])
+  }, [roomName, currentUser, router])
+
+  useEffect(() => {
+    if (!currentUser) return
+    void syncRoom()
+    const timer = setInterval(() => {
+      void syncRoom()
+    }, 1500)
+    return () => clearInterval(timer)
+  }, [currentUser, syncRoom])
 
   useEffect(() => {
     if (startGameCounter === null) return
@@ -106,140 +121,35 @@ export default function Game() {
         ...generateCards(),
         selectedCardIds: [],
       })
+      void updateRoomStatus(roomName, 'started')
       return
     }
     if (startGameCounter > 0) {
-      setTimeout(() => {
+      const t = setTimeout(() => {
         setStartGameCounter((state) => (state || 0) - 1)
       }, 1000)
+      return () => clearTimeout(t)
     }
-  }, [startGameCounter])
+  }, [startGameCounter, roomName])
 
   useEffect(() => {
     if (gameState.status !== 'started') return
     if (counter === 0) {
-      // TOOD: set game started in DB and sync if user refreshes the page
       setCounter(10 * 60)
       setGameState({
         status: 'finished',
       })
       setGameBoardState(defaultGameBoardState)
+      void updateRoomStatus(roomName, 'finished')
       return
     }
     if (counter > 0) {
-      setTimeout(() => {
+      const t = setTimeout(() => {
         setCounter((state) => (state || 0) - 1)
       }, 1000)
+      return () => clearTimeout(t)
     }
-  }, [gameState.status, counter])
-
-  useEffect(() => {
-    const room = supabaseClient.channel(roomName)
-
-    room
-      .on(
-        REALTIME_LISTEN_TYPES.PRESENCE,
-        { event: REALTIME_PRESENCE_LISTEN_EVENTS.JOIN },
-        ({ newPresences }) => {
-          setUsers((state) => {
-            const newUsers = newPresences.map((presence) => ({
-              name: presence.name,
-              score: 0,
-            }))
-            return [...state, ...newUsers]
-          })
-        }
-      )
-      .on(
-        REALTIME_LISTEN_TYPES.PRESENCE,
-        { event: REALTIME_PRESENCE_LISTEN_EVENTS.LEAVE },
-        ({ leftPresences }) => {
-          setUsers((state) => {
-            const newUsers = state.filter(
-              (user) => !leftPresences.some((p) => p.name === user.name)
-            )
-            return newUsers
-          })
-        }
-      )
-      .on(
-        REALTIME_LISTEN_TYPES.PRESENCE,
-        { event: REALTIME_PRESENCE_LISTEN_EVENTS.SYNC },
-        () => {
-          if (usersSynced) return
-          const state = room.presenceState<{
-            name: string
-            result: number
-            ready: boolean
-          }>()
-          setUsers(
-            Object.values(state).map((presence) => ({
-              name: presence?.[0]?.name,
-              score: 0,
-              ready: presence?.[0]?.ready,
-            }))
-          )
-          setUsersSynced(true)
-        }
-      )
-      .on(
-        REALTIME_LISTEN_TYPES.POSTGRES_CHANGES,
-        {
-          event: REALTIME_POSTGRES_CHANGES_LISTEN_EVENT.UPDATE,
-          schema: 'public',
-          table: 'results',
-          filter: `room_name=eq.${roomName}`,
-        },
-        (e) => {
-          setUsers((state) =>
-            state.map((user) =>
-              user.name === e.new.name
-                ? {
-                    ...user,
-                    score: e.new.result,
-                  }
-                : user
-            )
-          )
-        }
-      )
-      .on(
-        REALTIME_LISTEN_TYPES.BROADCAST,
-        { event: 'ready' },
-        ({ payload }) => {
-          setUsers((state) => {
-            const newState = state.map((user) => {
-              if (user.name === payload.username) {
-                return {
-                  ...user,
-                  ready: true,
-                }
-              }
-              return user
-            })
-            if (newState.every((user) => user.ready)) {
-              setStartGameCounter(5)
-            }
-            return newState
-          })
-        }
-      )
-      .subscribe(async (status) => {
-        if (status !== 'SUBSCRIBED') {
-          return
-        }
-
-        await room.track({
-          name: currentUser,
-          result: 0,
-          ready,
-        })
-      })
-
-    return () => {
-      void supabaseClient.removeChannel(room)
-    }
-  }, [roomName, currentUser])
+  }, [gameState.status, counter, roomName])
 
   useEffect(() => {
     if (gameState.status !== 'started') return
@@ -247,7 +157,7 @@ export default function Game() {
       return
 
     const result = gameBoardState.selectedCardIds.reduce(
-      (acc, curr) => acc + (gameBoardState.cards?.[curr].value || 0),
+      (acc, curr) => acc + (gameBoardState.cards?.[curr]?.value || 0),
       0
     )
 
@@ -257,22 +167,42 @@ export default function Game() {
         ...generateCards(),
         selectedCardIds: [],
       })
-      upsertResult(
-        roomName,
-        currentUser,
+      const nextScore =
         (users.find((u) => u.name === currentUser)?.score || 0) + 100
+      setUsers((prev) =>
+        prev.map((u) =>
+          u.name === currentUser ? { ...u, score: nextScore } : u
+        )
       )
+      void upsertPlayerResult({
+        roomName,
+        name: currentUser,
+        result: nextScore,
+        ready: true,
+      })
     } else {
       setIsResetting(true)
-      setTimeout(() => {
-        setGameState((state) => ({
+      const t = setTimeout(() => {
+        setGameBoardState((state) => ({
           ...state,
           selectedCardIds: [],
         }))
         setIsResetting(false)
       }, 500)
+      return () => clearTimeout(t)
     }
-  }, [gameState.status, gameBoardState.selectedCardIds])
+  }, [
+    gameState.status,
+    gameBoardState.selectedCardIds,
+    gameBoardState.numOfInputs,
+    gameBoardState.cards,
+    gameBoardState.expectedResult,
+    roomName,
+    currentUser,
+    users,
+  ])
+
+  const formattedSeconds = String(counter % 60).padStart(2, '0')
 
   return (
     <>
@@ -281,8 +211,11 @@ export default function Game() {
           Group code: {roomName}
           <button
             className="p-2 text-white rounded-lg shadow-lg group-hover"
+            title="Copy room code"
             onClick={() => {
-              navigator.clipboard.writeText(roomName)
+              void navigator.clipboard.writeText(roomName)
+              setCopied(true)
+              setTimeout(() => setCopied(false), 1500)
             }}
           >
             <svg
@@ -300,6 +233,7 @@ export default function Game() {
               />
             </svg>
           </button>
+          {copied && <span className="text-xs text-green-400 ml-1">Copied!</span>}
         </div>
       </div>
 
@@ -318,20 +252,25 @@ export default function Game() {
             Game Over! 🎉🎉🎉
           </div>
         )}
-        {!users.every((user) => user.ready) ? (
+        {!(users.length > 0 && users.every((user) => user.ready)) ? (
           ready ? (
             <div>Waiting for others to be ready...</div>
           ) : (
             <button
               className="px-6 py-2 bg-blue-500 text-white rounded-lg shadow-lg hover:bg-blue-600"
               onClick={async () => {
-                const room = supabaseClient.channel(roomName)
-                await room.send({
-                  type: 'broadcast',
-                  event: 'ready',
-                  payload: { username: currentUser },
-                })
                 setReady(true)
+                setUsers((prev) =>
+                  prev.map((u) =>
+                    u.name === currentUser ? { ...u, ready: true } : u
+                  )
+                )
+                await upsertPlayerResult({
+                  roomName,
+                  name: currentUser,
+                  ready: true,
+                })
+                await syncRoom()
               }}
             >
               Ready
@@ -343,23 +282,17 @@ export default function Game() {
         ) : null}
         {gameState.status === 'started' && (
           <span>
-            Time remaining: {Math.floor(counter / 60)}:{counter % 60}
+            Time remaining: {Math.floor(counter / 60)}:{formattedSeconds}
           </span>
         )}
       </div>
 
       {showResults && (
-        <Results
-          usersState={users}
-          currentUser={currentUser}
-        />
+        <Results usersState={users} currentUser={currentUser} />
       )}
       <div className="flex flex-col justify-center sm:grid sm:grid-cols-4 p-4 sm:p-10 w-full h-full">
         <div className="hidden sm:block sm:col-span-1">
-          <Results
-            usersState={users}
-            currentUser={currentUser}
-          />
+          <Results usersState={users} currentUser={currentUser} />
         </div>
         <div className="col-span-3 py-2 flex flex-col items-center px-4">
           <div className="grid grid-cols-4 gap-4 w-full">
@@ -402,15 +335,12 @@ export default function Game() {
           <div className="flex flex-row justify-center items-center mt-10 flex-wrap gap-y-2">
             {Array.from({ length: gameBoardState.numOfInputs }).map(
               (_, index) => (
-                <div
-                  key={index}
-                  className="flex items-center"
-                >
+                <div key={index} className="flex items-center">
                   {index > 0 && <span className="mx-2">+</span>}
                   <div
                     className={classNames(
                       'text-black bg-white rounded-lg h-12 w-12 sm:h-14 sm:w-16 flex items-center justify-center text-center',
-                      gameBoardState.selectedCardIds[index]
+                      gameBoardState.selectedCardIds[index] !== undefined
                         ? 'bg-gray-200 shadow-slate-600 cursor-pointer hover:bg-gray-300'
                         : 'bg-gray-600 shadow-slate-700',
                       isResetting && 'animate-wiggle'
@@ -454,7 +384,7 @@ function Results({
     <div className="flex flex-col">
       <h2 className="text-2xl font-bold">Results</h2>
       <div className="flex flex-col">
-        {usersState
+        {[...usersState]
           .sort((a, b) => b.score - a.score)
           .map((user) => (
             <div
@@ -467,7 +397,7 @@ function Results({
                 </div>
               )}
               <div className="flex items-center">
-                <div className="">
+                <div>
                   <div className="text-sm font-medium text-gray-100">
                     {user.name}
                     {user.ready && (
